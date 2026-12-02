@@ -12,10 +12,10 @@ every point of route_locations.py (--every N: every N-th point):
   actual      hourly GHI derived from the Himawari satellite (Open-Meteo Satellite Radiation
               API) – a satellite estimate, not a ground measurement
 
-No averages are computed. Besides the values themselves the script counts cloud events: an
-hour is cloudy if less than 60 % of the clear-sky sunshine arrives, a day if its energy is below
-80 % of a clear day. For every forecast it counts how many cloudy hours/days it caught (hit),
-missed, and how often it forecast clouds that did not come (false alarm).
+Everything is judged on the hourly irradiance (W/m²) – no daily energy, no averages. Besides
+the values themselves the script counts cloud events: an hour is cloudy if its irradiance is
+below 60 % of the clear-sky irradiance. For every forecast it counts how many cloudy hours it
+caught (hit), missed, and how often it forecast clouds that did not come (false alarm).
 The models forecast systematically too little sunshine, so each forecast is also written
 multiplied by the fixed factor of main.py / trip_forecast.py ("… | corrected", ECMWF × 1.06,
 GFS × 1.03; off with --no-bias-correction).
@@ -23,17 +23,17 @@ GFS × 1.03; off with --no-bias-correction).
 Output (folder validation_openmeteo_<start date>/):
   data_hourly.csv      all hourly values per route point (time UTC and local ACST, clear sky,
                        actual, every forecast) – daytime hours only
-  cloud_events.csv     counts per model and lead time: cloud hours/days that were forecast (hit),
-                       missed, false alarms – hourly, hourly with ±1 h tolerance, and per day
+  cloud_events.csv     counts per model and lead time: cloud hours that were forecast (hit),
+                       missed, false alarms – exact hour and with ±1 h tolerance,
                        plus confidence in %: clouds caught (share of actual clouds that were
                        forecast), warning right (share of forecast clouds that came), all right
   fig_cloud_events.png the same as bar chart for ECMWF × 1.06 and GFS × 1.03 (counts, no averages)
-  reliability.csv      how far off is each forecast: deviation forecast − actual in % of clear sky,
-                       per point-day (energy) and point-hour, per lead time, calm vs. unsettled
-                       days and per period: share within ±10 %, share with too little / too much
-                       sun, 50 % / 90 % percentile and maximum of the deviation (no averages)
-  fig_deltas.png       every single deviation as a dot, per lead time, calm vs. unsettled
-  fig_reliability.png  per lead time: how often within ±10 %, 90 % and worst-case deviation
+  reliability.csv      how far off is each forecast: irradiance forecast − actual (W/m²) per
+                       point-hour, per lead time, calm vs. unsettled days and per period: share
+                       within ±100 W/m², share with too little / too much sun, 50 % / 90 %
+                       percentile and maximum of the deviation, 10 % / 90 % with sign
+  fig_deltas.png       every single deviation (W/m²) as a dot, per lead time, calm vs. unsettled
+  fig_reliability.png  per lead time: how often within ±100 W/m², 90 % and worst-case deviation
   cloud_strength.csv   how cloudy: class of forecast vs. class of actual hour (clear ≥ 80 %,
   fig_cloud_strength.png light 60–80 %, medium 30–60 %, heavy < 30 % of clear sky), counts
   fig_timeseries.png   ECMWF × 1.06 only: newest forecast, 1 day and 2 days before in one figure,
@@ -74,15 +74,15 @@ SAT_URL = "https://satellite-api.open-meteo.com/v1/archive"
 # than ECMWF/GFS, false cloud alarms; add them with --models if wanted)
 DEFAULT_MODELS = "ecmwf_ifs025,gfs_global"
 CLOUDY_HOUR = 0.6          # an hour is "cloudy" if less than 60 % of the clear-sky sunshine arrives
-CLOUDY_DAY = 0.8           # a day is "cloudy" if its energy is below 80 % of a clear day
 MAX_LEAD_DAYS = 5           # forecasts from 1 … 5 days before (Open-Meteo Previous Runs API)
 LEADS = [(0, "short lead")] + [(d, f"{d} day{'s' if d > 1 else ''} ahead") for d in range(1, MAX_LEAD_DAYS + 1)]
 DEFAULT_PERIODS = [("2026-08-22", "2026-08-29")]       # race week 2026, local dates (ACST)
 # --race-weeks: the same calendar week in every year Open-Meteo has archived forecasts for
 # (Previous Runs API: from January 2024)
 RACE_WEEKS = [("2024-08-22", "2024-08-29"), ("2025-08-22", "2025-08-29"), ("2026-08-22", "2026-08-29")]
-CALM_DAY = 0.9              # a day is "calm" if at least 90 % of a clear day's energy arrived
-WITHIN = 10                 # "reliable": forecast within ±10 % of the clear-sky value
+CALM_CLEAR = 0.8            # calm day at a point: at least 90 % of its bright hours got ≥ 80 % of
+CALM_SHARE = 0.9            #   the clear-sky irradiance (actual, satellite)
+WITHIN_WM2 = 100            # "right": forecast irradiance within ±100 W/m² of the actual
 # how cloudy: share of the clear-sky sunshine that arrives in an hour
 STRENGTH = [("clear", 0.8), ("light", 0.6), ("medium", 0.3), ("heavy", 0.0)]
 # fixed bias-correction factors – the same as in main.py / trip_forecast.py (from the 2025+2026
@@ -401,19 +401,6 @@ def main():
     days = sorted(set(local_day))
     dpos = {d: [j for j, ld in enumerate(local_day) if ld == d] for d in days}
 
-    def day_energy(v):                             # kWh/m² per point and local day (sum, daytime)
-        out = np.full((n, len(days)), np.nan)
-        for di, d in enumerate(days):
-            js = dpos[d]
-            need = day[:, js]
-            vv = v[:, js]
-            ok = np.all(np.isfinite(vv) | ~need, axis=1) & need.any(axis=1)
-            out[:, di] = np.where(ok, np.where(need, vv, 0).sum(axis=1) / 1000.0, np.nan)
-        return out
-    e_act, e_cs = day_energy(y), day_energy(cs)
-    act_d = np.isfinite(e_act) & (e_act < CLOUDY_DAY * e_cs)
-    ok_d_act = np.isfinite(e_act)
-
     ev_rows = []
     for m in models:
         for d, lab in LEADS:
@@ -436,19 +423,9 @@ def main():
                                     hits=hits, misses=misses, false_alarms=false_al, correct_clear=clear_ok,
                                     forecast_clouds=int(pred_h.sum()), confirmed=confirmed,
                                     forecast_clear=int((ok & ~P).sum())))
-            e_f = day_energy(f)
-            ok_d = ok_d_act & np.isfinite(e_f)
-            pred_d = ok_d & (e_f < CLOUDY_DAY * e_cs)
-            a_d = act_d & ok_d
-            ev_rows.append(dict(model=m, lead=lab, scale="day", cloud_events=int(a_d.sum()),
-                                hits=int((pred_d & a_d).sum()), misses=int((a_d & ~pred_d).sum()),
-                                false_alarms=int((pred_d & ~a_d).sum()),
-                                correct_clear=int((ok_d & ~a_d & ~pred_d).sum()),
-                                forecast_clouds=int(pred_d.sum()), confirmed=int((pred_d & a_d).sum()),
-                                forecast_clear=int((ok_d & ~pred_d).sum())))
     # confidence in % (shares of counted cases): caught = share of actual clouds that were
     # forecast; warning right = share of forecast clouds that came; all right = share of all
-    # judged hours/days where forecast and reality agreed (cloudy or clear).
+    # judged hours where forecast and reality agreed (cloudy or clear).
     # Read as probabilities: model warns → warning_right_pct % chance the clouds come;
     # model says clear → clouds_despite_clear_pct % chance they come anyway.
     pct = lambda num, den: round(100 * num / den) if den else ""
@@ -467,86 +444,82 @@ def main():
         w.writeheader()
         w.writerows(ev_rows)
     if ev_rows:
-        print(f"\nCloud events (hour: < {CLOUDY_HOUR:.0%} of clear sky; day: < {CLOUDY_DAY:.0%} of a clear day):")
+        print(f"\nCloud events (cloudy hour: irradiance < {CLOUDY_HOUR:.0%} of clear sky):")
         for r in ev_rows:
-            if r["scale"] in ("hour ±1 h", "day"):
+            if r["scale"] in ("hour", "hour ±1 h"):
                 print(f"  {r['model']:<13} {r['lead']:<13} {r['scale']:<10} "
-                      f"{r['hits']} of {r['cloud_events']} cloud {'days' if r['scale'] == 'day' else 'hours'} forecast, "
+                      f"{r['hits']} of {r['cloud_events']} cloud hours forecast, "
                       f"{r['misses']} missed, {r['false_alarms']} false alarms → clouds caught {r['caught_pct']} %, "
                       f"warning right {r['warning_right_pct']} %, clouds despite 'clear' "
                       f"{r['clouds_despite_clear_pct']} %")
 
-    # ---- reliability: how far off is each forecast? Every single point-day and point-hour is
-    #      kept and described by shares, percentiles and the maximum – no averages.
-    #        day:  energy forecast − actual, in % of a clear day's energy at that point
-    #        hour: GHI forecast − actual, in % of the clear-sky GHI of that hour (and in W/m²),
-    #              hours with clear sky > 200 W/m²
-    #      weather: calm = the day was (nearly) clear, actual ≥ 90 % of a clear day;
-    #               unsettled = all other days (clouds, fronts)
-    calm_d = np.isfinite(e_act) & (e_act >= CALM_DAY * e_cs)
+    # ---- reliability: how far off is each forecast? Every single point-hour is kept and
+    #      described by shares, percentiles and the maximum – no averages.
+    #      deviation = forecast irradiance − actual irradiance (W/m²), hours with clear sky > 200 W/m²
+    #      weather: calm day at a point = at least 90 % of its bright hours got ≥ 80 % of the
+    #               clear-sky irradiance; unsettled = all other days (clouds, fronts)
     hour_day = np.array([days.index(ld) for ld in local_day])
+    k_all = np.where(strong, y / np.where(cs > 0, cs, 1), np.nan)
+    calm_d = np.zeros((n, len(days)), bool)
+    for di, d_ in enumerate(days):
+        kk = k_all[:, dpos[d_]]
+        cnt = np.isfinite(kk).sum(axis=1)
+        clear_n = (kk >= CALM_CLEAR).sum(axis=1)
+        calm_d[:, di] = (cnt > 0) & (clear_n >= CALM_SHARE * np.maximum(cnt, 1))
     calm_h = calm_d[:, hour_day]
     day_period = np.array([next(i for i, (d0, d1) in enumerate(pdates) if d0 <= d <= d1) for d in days])
     hour_period = day_period[hour_day]
     plabels = [f"{d0:%d.%m.}–{d1:%d.%m.%Y}" for d0, d1 in pdates]
 
-    def describe(v, wm2=None):
-        """Shares, percentiles and maximum of the deviations v (in % of clear sky)."""
+    def describe(v, pct_clear):
+        """Shares, percentiles and maximum of the deviations v (W/m²)."""
         ok = np.isfinite(v)
-        v = v[ok]
+        v, pc = v[ok], np.abs(pct_clear[ok])
         if not len(v):
             return None
         av = np.abs(v)
-        r = dict(n=len(v), within_10_pct=round(100 * float((av <= WITHIN).mean()), 1),
-                 too_little_sun_pct=round(100 * float((v < -WITHIN).mean()), 1),
-                 too_much_sun_pct=round(100 * float((v > WITHIN).mean()), 1),
-                 abs_p50=round(float(np.percentile(av, 50)), 1), abs_p90=round(float(np.percentile(av, 90)), 1),
-                 abs_max=round(float(av.max()), 1),
-                 p10=round(float(np.percentile(v, 10)), 1), p90=round(float(np.percentile(v, 90)), 1))
-        if wm2 is not None:
-            aw = np.abs(wm2[ok])
-            r.update(abs_p90_wm2=round(float(np.percentile(aw, 90))), abs_max_wm2=round(float(aw.max())))
-        return r
+        return dict(n=len(v), within_pct=round(100 * float((av <= WITHIN_WM2).mean()), 1),
+                    too_little_sun_pct=round(100 * float((v < -WITHIN_WM2).mean()), 1),
+                    too_much_sun_pct=round(100 * float((v > WITHIN_WM2).mean()), 1),
+                    abs_p50_wm2=round(float(np.percentile(av, 50))), abs_p90_wm2=round(float(np.percentile(av, 90))),
+                    abs_max_wm2=round(float(av.max())),
+                    p10_wm2=round(float(np.percentile(v, 10))), p90_wm2=round(float(np.percentile(v, 90))),
+                    abs_p90_pct_of_clear_sky=round(float(np.percentile(pc, 90)), 1))
 
-    deltas = {}           # (model, lead, scale) -> (deviation % of clear sky, calm mask)
+    deltas = {}           # (model, lead) -> (deviation W/m², calm mask)
     rel_rows = []
+    per_h = hour_period[None, :].repeat(n, 0)
     for m in models:
         for d, lab in LEADS:
             k = f"{m} | {lab} | corrected" if f"{m} | {lab} | corrected" in series else f"{m} | {lab}"
             if k not in series:
                 continue
             f = series[k]
-            e_f = day_energy(f)
-            dd = np.where(np.isfinite(e_f) & np.isfinite(e_act) & (e_cs > 0),
-                          100 * (e_f - e_act) / np.where(e_cs > 0, e_cs, 1), np.nan)
-            ok_h = strong & np.isfinite(f)
-            dh = np.where(ok_h, 100 * (f - y) / np.where(cs > 0, cs, 1), np.nan)
-            dh_w = np.where(ok_h, f - y, np.nan)
-            deltas[(m, lab, "day")] = (dd, calm_d)
-            deltas[(m, lab, "hour")] = (dh, calm_h)
-            for scale, v, calm, per, w_ in (("day", dd, calm_d, day_period[None, :].repeat(n, 0), None),
-                                            ("hour", dh, calm_h, hour_period[None, :].repeat(n, 0), dh_w)):
-                groups = [("all", "all", np.ones_like(calm)), ("all", "calm", calm), ("all", "unsettled", ~calm)]
-                if len(pdates) > 1:
-                    groups += [(plabels[pi], wx, msk & (per == pi)) for pi in range(len(pdates))
-                               for wx, msk in (("all", np.ones_like(calm)), ("calm", calm), ("unsettled", ~calm))]
-                for plab, wx, msk in groups:
-                    r = describe(np.where(msk, v, np.nan), None if w_ is None else np.where(msk, w_, np.nan))
-                    if r:
-                        rel_rows.append(dict(model=m, lead=lab, scale=scale, period=plab, weather=wx, **r))
-    rel_fields = ["model", "lead", "scale", "period", "weather", "n", "within_10_pct", "too_little_sun_pct",
-                  "too_much_sun_pct", "abs_p50", "abs_p90", "abs_max", "p10", "p90", "abs_p90_wm2", "abs_max_wm2"]
+            ok_h = strong & np.isfinite(f) & np.isfinite(y)
+            dh = np.where(ok_h, f - y, np.nan)
+            dpc = np.where(ok_h, 100 * (f - y) / np.where(cs > 0, cs, 1), np.nan)
+            deltas[(m, lab)] = (dh, calm_h)
+            groups = [("all", "all", np.ones_like(calm_h)), ("all", "calm", calm_h), ("all", "unsettled", ~calm_h)]
+            if len(pdates) > 1:
+                groups += [(plabels[pi], wx, msk & (per_h == pi)) for pi in range(len(pdates))
+                           for wx, msk in (("all", np.ones_like(calm_h)), ("calm", calm_h), ("unsettled", ~calm_h))]
+            for plab, wx, msk in groups:
+                r = describe(np.where(msk, dh, np.nan), np.where(msk, dpc, np.nan))
+                if r:
+                    rel_rows.append(dict(model=m, lead=lab, period=plab, weather=wx, **r))
+    rel_fields = ["model", "lead", "period", "weather", "n", "within_pct", "too_little_sun_pct", "too_much_sun_pct",
+                  "abs_p50_wm2", "abs_p90_wm2", "abs_max_wm2", "p10_wm2", "p90_wm2", "abs_p90_pct_of_clear_sky"]
     with open(os.path.join(a.out, "reliability.csv"), "w", newline="") as fcsv:
         w = csv.DictWriter(fcsv, fieldnames=rel_fields)
         w.writeheader()
         w.writerows(rel_rows)
     if rel_rows:
-        print(f"\nReliability (deviation in % of clear sky; 'within' = at most ±{WITHIN:.0f} %):")
+        print(f"\nReliability of the hourly irradiance ('within' = at most ±{WITHIN_WM2} W/m² off):")
         for r in rel_rows:
-            if r["period"] == "all" and r["scale"] == "day":
-                print(f"  {r['model']:<13} {r['lead']:<13} day  {r['weather']:<9} {r['n']:>5} point-days: "
-                      f"{r['within_10_pct']:>5} % within, in 90 % of cases off by ≤ {r['abs_p90']} %, "
-                      f"worst {r['abs_max']} %; too little sun {r['too_little_sun_pct']} %, "
+            if r["period"] == "all":
+                print(f"  {r['model']:<13} {r['lead']:<13} {r['weather']:<9} {r['n']:>6} point-hours: "
+                      f"{r['within_pct']:>5} % within, in 90 % of hours off by ≤ {r['abs_p90_wm2']} W/m², "
+                      f"worst {r['abs_max_wm2']} W/m²; too little sun {r['too_little_sun_pct']} %, "
                       f"too much {r['too_much_sun_pct']} %")
 
     # ---- how cloudy? Classes of the share of clear-sky sunshine that arrives (per hour),
@@ -666,7 +639,7 @@ def main():
             or sorted({r["model"] for r in ev_rows})
         if ev_models:
             fig, axs = plt.subplots(len(ev_models), 2, figsize=(16, 4.5 * len(ev_models)), squeeze=False)
-            for c_i, (scale, unit) in enumerate((("hour ±1 h", "point-hours"), ("day", "point-days"))):
+            for c_i, scale in enumerate(("hour", "hour ±1 h")):
                 ymax = max([max(r["hits"], r["misses"], r["false_alarms"]) for r in ev_rows
                             if r["scale"] == scale and r["model"] in ev_models] or [1])
                 for r_i, m in enumerate(ev_models):
@@ -687,16 +660,16 @@ def main():
                                       + f"\nif clear: {r['clouds_despite_clear_pct']} %"
                                       for r in rows], fontsize=7.5)
                     ax.set_ylim(0, ymax * 1.12)                  # same scale for both models
-                    ax.set_ylabel(f"number of {unit}")
+                    ax.set_ylabel("number of point-hours")
                     total = rows[0]["cloud_events"] if rows else 0
                     fac = f" × {BIAS_FACTOR[m]:.2f}" if m in BIAS_FACTOR else ""
-                    ax.set_title(f"{m}{fac}: " + ("cloudy hours (timing ±1 h)" if scale != "day" else "cloudy days")
-                                 + f" – {total} actual cloudy {unit}", fontsize=10)
+                    ax.set_title(f"{m}{fac}: cloudy hours " + ("(exact hour)" if scale == "hour" else "(timing ±1 h)")
+                                 + f" – {total} actual cloudy point-hours", fontsize=10)
                     ax.grid(axis="y", alpha=0.3)
             h_, l_ = axs[0, 0].get_legend_handles_labels()
             fig.legend(h_, l_, loc="lower center", ncol=3, fontsize=8)
-            fig.suptitle("Did the models forecast the clouds? Counts per lead time "
-                         "(point-hours / point-days = summed over all route points)\n"
+            fig.suptitle(f"Did the models forecast the clouds? Cloudy hour = irradiance below {CLOUDY_HOUR:.0%} "
+                         "of clear sky (point-hours summed over all route points)\n"
                          "caught = share of actual clouds that were forecast · "
                          "warning right = chance clouds come when the model warns · "
                          "if clear = chance clouds come anyway when the model says clear", fontsize=11)
@@ -704,98 +677,92 @@ def main():
             fig.savefig(os.path.join(a.out, "fig_cloud_events.png"), dpi=110)
             plt.close(fig)
 
-        # deviations: every point-day / point-hour as a dot, per lead time, calm vs. unsettled
+        # deviations: every point-hour as a dot, per lead time, calm vs. unsettled (W/m²)
         dm = [m for m in ("ecmwf_ifs025", "gfs_global") if any(k[0] == m for k in deltas)] \
             or sorted({k[0] for k in deltas})
         wcol = {"calm": "#3b7dd8", "unsettled": "#e8590c"}
+        tick = lambda lab: lab.replace(" ahead", " before").replace("short lead", "newest")
         if dm:
             rng = np.random.default_rng(0)
-            fig, axs = plt.subplots(len(dm), 2, figsize=(16, 4.8 * len(dm)), squeeze=False)
+            fig, axs = plt.subplots(len(dm), 1, figsize=(15, 5 * len(dm)), squeeze=False)
             for r_i, m in enumerate(dm):
                 fac = f" × {BIAS_FACTOR[m]:.2f}" if m in BIAS_FACTOR and not a.no_bias_correction else ""
-                for c_i, (scale, unit) in enumerate((("day", "point-day: energy of the day"),
-                                                     ("hour", "point-hour"))):
-                    ax = axs[r_i, c_i]
-                    labs = [lab for _, lab in LEADS if (m, lab, scale) in deltas]
-                    for x_i, lab in enumerate(labs):
-                        v, calm = deltas[(m, lab, scale)]
-                        for off, wx, msk in ((-0.18, "calm", calm), (0.18, "unsettled", ~calm)):
-                            vv = v[msk & np.isfinite(v)]
-                            if not len(vv):
-                                continue
-                            xs = x_i + off + rng.uniform(-0.12, 0.12, len(vv))
-                            ax.scatter(xs, vv, s=2 if scale == "hour" else 5, color=wcol[wx], alpha=0.15,
-                                       lw=0, rasterized=True)
-                            lo, hi = np.percentile(vv, [10, 90])
-                            ax.plot([x_i + off] * 2, [lo, hi], color="k", lw=3, solid_capstyle="butt")
-                            ax.plot([x_i + off - 0.13, x_i + off + 0.13], [vv.min()] * 2, color="k", lw=1)
-                            ax.plot([x_i + off - 0.13, x_i + off + 0.13], [vv.max()] * 2, color="k", lw=1)
-                        r = next((q for q in rel_rows if q["model"] == m and q["lead"] == lab and
-                                  q["scale"] == scale and q["period"] == "all" and q["weather"] == "all"), None)
-                        if r:
-                            ax.text(x_i, 1.0, f"within ±{WITHIN} %: {r['within_10_pct']:.0f} %\n"
-                                    f"90 % of cases ≤ {r['abs_p90']:.0f} %\nworst {r['abs_max']:.0f} %",
-                                    transform=ax.get_xaxis_transform(), ha="center", va="bottom", fontsize=7)
-                    ax.axhspan(-WITHIN, WITHIN, color="#2f9e44", alpha=0.1)
-                    ax.axhline(0, color="k", lw=0.8)
-                    ax.set_xticks(range(len(labs)),
-                                  [lab.replace(" ahead", " before").replace("short lead", "newest") for lab in labs])
-                    ax.set_ylabel("forecast − actual, % of clear sky")
-                    ax.set_ylim(-100, 100)
-                    ax.set_title(f"{m}{fac}: each {unit}\n\n\n", fontsize=10)
-                    ax.grid(axis="y", alpha=0.3)
-                    ax.text(0.005, 0.02, "below 0: forecast too little sun (too careful)", transform=ax.transAxes,
-                            fontsize=7, color="0.3")
-                    ax.text(0.005, 0.97, "above 0: forecast too much sun", transform=ax.transAxes, fontsize=7,
-                            color="0.3", va="top")
+                ax = axs[r_i, 0]
+                labs = [lab for _, lab in LEADS if (m, lab) in deltas]
+                for x_i, lab in enumerate(labs):
+                    v, calm = deltas[(m, lab)]
+                    for off, wx, msk in ((-0.18, "calm", calm), (0.18, "unsettled", ~calm)):
+                        vv = v[msk & np.isfinite(v)]
+                        if not len(vv):
+                            continue
+                        xs = x_i + off + rng.uniform(-0.12, 0.12, len(vv))
+                        ax.scatter(xs, vv, s=2, color=wcol[wx], alpha=0.15, lw=0, rasterized=True)
+                        lo, hi = np.percentile(vv, [10, 90])
+                        ax.plot([x_i + off] * 2, [lo, hi], color="k", lw=3, solid_capstyle="butt")
+                        ax.plot([x_i + off - 0.13, x_i + off + 0.13], [vv.min()] * 2, color="k", lw=1)
+                        ax.plot([x_i + off - 0.13, x_i + off + 0.13], [vv.max()] * 2, color="k", lw=1)
+                    r = next((q for q in rel_rows if q["model"] == m and q["lead"] == lab and
+                              q["period"] == "all" and q["weather"] == "all"), None)
+                    if r:
+                        ax.text(x_i, 1.0, f"within ±{WITHIN_WM2} W/m²: {r['within_pct']:.0f} %\n"
+                                f"90 % of hours ≤ {r['abs_p90_wm2']} W/m²\nworst {r['abs_max_wm2']} W/m²",
+                                transform=ax.get_xaxis_transform(), ha="center", va="bottom", fontsize=7.5)
+                ax.axhspan(-WITHIN_WM2, WITHIN_WM2, color="#2f9e44", alpha=0.1)
+                ax.axhline(0, color="k", lw=0.8)
+                ax.set_xticks(range(len(labs)), [tick(lab) for lab in labs])
+                ax.set_ylabel("forecast − actual irradiance [W/m²]")
+                ax.set_ylim(-1000, 1000)
+                ax.set_title(f"{m}{fac}: each route point in each hour\n\n\n", fontsize=10)
+                ax.grid(axis="y", alpha=0.3)
+                ax.text(0.005, 0.02, "below 0: forecast too little sun (too careful)", transform=ax.transAxes,
+                        fontsize=7, color="0.3")
+                ax.text(0.005, 0.97, "above 0: forecast too much sun", transform=ax.transAxes, fontsize=7,
+                        color="0.3", va="top")
             from matplotlib.lines import Line2D
             fig.legend([Line2D([], [], marker="o", ls="", color=wcol["calm"]),
                         Line2D([], [], marker="o", ls="", color=wcol["unsettled"]),
                         Line2D([], [], color="k", lw=3), Line2D([], [], color="k", lw=1)],
-                       [f"calm day (≥ {CALM_DAY:.0%} of a clear day arrived)", "unsettled day (clouds, fronts)",
-                        "80 % of the cases lie on the thick bar (10–90 %)", "smallest / largest deviation"],
+                       [f"calm day (≥ {CALM_SHARE:.0%} of the hours clear)", "unsettled day (clouds, fronts)",
+                        "80 % of the hours lie on the thick bar (10–90 %)", "smallest / largest deviation"],
                        loc="lower center", ncol=4, fontsize=8)
-            fig.suptitle("How far off are the forecasts? Every dot is one route point on one day (left) or "
-                         f"in one hour (right) – green band = within ±{WITHIN} %", fontsize=11)
+            fig.suptitle("How far off is the irradiance forecast? Every dot is one route point in one hour "
+                         f"– green band = within ±{WITHIN_WM2} W/m²", fontsize=11)
             fig.tight_layout(rect=(0, 0.04, 1, 0.97))
             fig.savefig(os.path.join(a.out, "fig_deltas.png"), dpi=110)
             plt.close(fig)
 
-            # when do the forecasts become reliable? share within ±10 % and the 90 % / worst deviation
-            fig, axs = plt.subplots(2, 2, figsize=(14, 8.5), squeeze=False)
+            # when does the forecast become reliable? share within ±100 W/m², 90 % and worst deviation
+            fig, axs = plt.subplots(1, 2, figsize=(15, 5.2), squeeze=False)
             lstyle = {"all": "-", "calm": ":", "unsettled": "--"}
-            for c_i, scale in enumerate(("day", "hour")):
-                for m in dm:
-                    col = mcol.get(m, "k")
-                    for wx in ("all", "calm", "unsettled"):
-                        rr = [next((q for q in rel_rows if q["model"] == m and q["lead"] == lab and q["scale"] == scale
-                                    and q["period"] == "all" and q["weather"] == wx), None) for _, lab in LEADS]
-                        xs = [i for i, q in enumerate(rr) if q]
-                        if not xs:
-                            continue
-                        name = f"{m}, {wx}"
-                        axs[0, c_i].plot(xs, [rr[i]["within_10_pct"] for i in xs], lstyle[wx], marker="o",
-                                         color=col, label=name)
-                        if wx == "all":
-                            axs[1, c_i].plot(xs, [rr[i]["abs_p90"] for i in xs], "-", marker="o", color=col,
-                                             label=f"{m}: in 90 % of cases at most")
-                            axs[1, c_i].plot(xs, [rr[i]["abs_max"] for i in xs], ":", marker="x", color=col,
-                                             label=f"{m}: worst case")
-                ticks = [lab.replace(" ahead", " before").replace("short lead", "newest") for _, lab in LEADS]
-                for r_i in range(2):
-                    axs[r_i, c_i].set_xticks(range(len(LEADS)), ticks)
-                    axs[r_i, c_i].grid(alpha=0.3)
-                axs[0, c_i].set_ylim(0, 100)
-                axs[0, c_i].set_ylabel(f"% of point-{scale}s within ±{WITHIN} %")
-                axs[0, c_i].set_title(f"{'Energy per day' if scale == 'day' else 'Hourly sunshine'}: "
-                                      f"how often is the forecast right (within ±{WITHIN} % of clear sky)?",
-                                      fontsize=10)
-                axs[1, c_i].set_ylabel("deviation, % of clear sky")
-                axs[1, c_i].set_title("How large is the deviation at most?", fontsize=10)
-                axs[0, c_i].legend(fontsize=7, ncol=2)
-                axs[1, c_i].legend(fontsize=7)
-            fig.suptitle("Reliability by lead time" + (f" – {len(pdates)} periods: " + ", ".join(plabels)
-                                                       if len(pdates) > 1 else f" – {plabels[0]}"), fontsize=11)
+            for m in dm:
+                col = mcol.get(m, "k")
+                for wx in ("all", "calm", "unsettled"):
+                    rr = [next((q for q in rel_rows if q["model"] == m and q["lead"] == lab
+                                and q["period"] == "all" and q["weather"] == wx), None) for _, lab in LEADS]
+                    xs = [i for i, q in enumerate(rr) if q]
+                    if not xs:
+                        continue
+                    axs[0, 0].plot(xs, [rr[i]["within_pct"] for i in xs], lstyle[wx], marker="o", color=col,
+                                   label=f"{m}, {wx}")
+                    if wx == "all":
+                        axs[0, 1].plot(xs, [rr[i]["abs_p90_wm2"] for i in xs], "-", marker="o", color=col,
+                                       label=f"{m}: in 90 % of hours at most")
+                        axs[0, 1].plot(xs, [rr[i]["abs_max_wm2"] for i in xs], ":", marker="x", color=col,
+                                       label=f"{m}: worst hour")
+            for c_i in range(2):
+                axs[0, c_i].set_xticks(range(len(LEADS)), [tick(lab) for _, lab in LEADS])
+                axs[0, c_i].grid(alpha=0.3)
+            axs[0, 0].set_ylim(0, 100)
+            axs[0, 0].set_ylabel(f"% of point-hours within ±{WITHIN_WM2} W/m²")
+            axs[0, 0].set_title(f"How often is the irradiance forecast right (within ±{WITHIN_WM2} W/m²)?",
+                                fontsize=10)
+            axs[0, 1].set_ylabel("deviation [W/m²]")
+            axs[0, 1].set_title("How large is the deviation at most?", fontsize=10)
+            axs[0, 0].legend(fontsize=7, ncol=2)
+            axs[0, 1].legend(fontsize=7)
+            fig.suptitle("Reliability of the hourly irradiance by lead time"
+                         + (f" – {len(pdates)} periods: " + ", ".join(plabels) if len(pdates) > 1
+                            else f" – {plabels[0]}"), fontsize=11)
             fig.tight_layout()
             fig.savefig(os.path.join(a.out, "fig_reliability.png"), dpi=110)
             plt.close(fig)

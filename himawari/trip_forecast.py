@@ -47,6 +47,7 @@ import json
 import os
 import sys
 import threading
+import time
 
 import numpy as np
 
@@ -179,6 +180,21 @@ def fetch(url, pts, params, label, quiet=False):
         if not quiet or host in DOWN:
             print(f"  ! {label}: {err['msg'] or 'no data'}")
         return None
+    # some batches failed (often the request limit, e.g. for the heavy ensemble): try them again,
+    # one after another, waiting for the limit to reset if Open-Meteo says so
+    for attempt in range(3):
+        failed = [k for k, r in enumerate(res) if r is None]
+        if not failed or host in DOWN:
+            break
+        wait = 65 if "limit" in err["msg"].lower() or "429" in err["msg"] else 5
+        print(f"  {label}: {len(failed)} of {len(batches)} requests failed ({err['msg'][:80]}) – "
+              f"waiting {wait} s and trying again")
+        time.sleep(wait)
+        for k in failed:
+            res[k] = get(batches[k])
+    missing = sum(len(batches[k]) for k, r in enumerate(res) if r is None)
+    if missing:
+        print(f"  ! {label}: no data for {missing} of {len(pts)} route points ({err['msg'][:80]})")
     out = [None] * len(pts)
     for idx, r in zip(batches, res):
         for i, d in zip(idx, r or []):

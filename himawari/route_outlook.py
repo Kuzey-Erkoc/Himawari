@@ -5,16 +5,16 @@ For every one of the route points the script fetches the hourly irradiance forec
 (ECMWF × 1.06 and GFS × 1.03, same correction as trip_forecast.py) and shows
   - where along the route and when the sun shines (km × time),
   - where clouds are expected (share of the clear-sky sunshine that arrives),
-  - the energy per day at every km, per model.
-No averages: every value belongs to one route point and one hour or day.
+  - where the two models disagree (GFS − ECMWF, W/m²) – there the forecast is uncertain.
+Everything is hourly irradiance (W/m²); no daily energy, no averages.
 
 Unlike trip_forecast.py this does not simulate the car: it shows the whole route at once,
 so you can see where a cloud band lies and when it moves through.
 
 Output (folder route_outlook/):
-  route_outlook.png    3 panels: sunshine km × time, clouds km × time, energy per day along the route
-  route_outlook.csv    per route point and local day: km, energy per model, clear-day energy
-  printed              per day: cloudy stretches (km from–to) and the darkest point
+  route_outlook.png    3 panels (km × time): irradiance, clouds, disagreement of the models
+  route_outlook.csv    per route point and hour: clear sky and irradiance per model (W/m²)
+  printed              per day: where and when cloudy hours are expected in the driving hours
 
 Usage (in the folder with trip_forecast.py and route_locations.py):
     python route_outlook.py                  # next 5 days, ECMWF + GFS
@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import trip_forecast as tf  # noqa: E402  (route, clear sky, fetch, correction factors)
 
 CLOUDY_HOUR = 0.6   # hour cloudy if less than 60 % of clear-sky sunshine arrives (as om_valid.py)
-CLOUDY_DAY = 0.8    # day cloudy if less than 80 % of a clear day's energy (as om_valid.py)
+DRIVE_HOURS = (8, 17)   # local driving time
 TOWNS = [("Katherine", -14.465, 132.264), ("Tennant Creek", -19.646, 134.191),
          ("Alice Springs", -23.698, 133.880), ("Coober Pedy", -29.013, 134.755),
          ("Port Augusta", -32.490, 137.770)]
@@ -114,44 +114,44 @@ def main():
     cs = np.stack([tf.clear_sky(lat, lon, starts[j] + dt.timedelta(minutes=30)) for j in keep], axis=1)
 
     day_idx = {d: [j for j, t in enumerate(loc) if t.date() == d] for d in days}
-    e_cs = {d: cs[:, day_idx[d]].sum(axis=1) / 1000 for d in days}   # kWh/m² per point
-    energy = {m: {d: np.where(np.isfinite(data[m][:, day_idx[d]]).all(axis=1),
-                              np.nansum(data[m][:, day_idx[d]], axis=1) / 1000, np.nan)
-                  for d in days} for m in data}
 
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "route_outlook.csv"), "w", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["point", "km", "latitude", "longitude", "local_day", "clear_day_kwh_m2"]
-                   + [f"{NAMES.get(m, m)}_kwh_m2" for m in data])
-        for d in days:
+        w.writerow(["hour_start_local", "point", "km", "latitude", "longitude", "clear_sky_wm2"]
+                   + [f"{NAMES.get(m, m)}_wm2" for m in data])
+        for j, t in enumerate(loc):
+            if not np.any(cs[:, j] > 0):
+                continue
             for i, p in enumerate(pts):
-                w.writerow([p[2], round(km[i], 1), p[0], p[1], d.isoformat(), round(e_cs[d][i], 2)]
-                           + [("" if not np.isfinite(energy[m][d][i]) else round(energy[m][d][i], 2))
+                w.writerow([f"{t:%Y-%m-%d %H:%M}", p[2], round(km[i], 1), p[0], p[1], round(float(cs[i, j]))]
+                           + [("" if not np.isfinite(data[m][i, j]) else round(float(data[m][i, j])))
                               for m in data])
 
     # ------------------------------------------------------------ printed summary (no averages)
     main_m = models[0] if models[0] in data else list(data)[0]
     corr = "" if a.no_bias_correction else f" × {tf.BIAS_FACTOR.get(main_m, 1.0):.2f}"
-    print(f"\nCloudy stretches per day ({NAMES.get(main_m, main_m)}{corr}: day energy below "
-          f"{CLOUDY_DAY:.0%} of a clear day):")
+    print(f"\nCloudy hours in the driving hours {DRIVE_HOURS[0]:02d}–{DRIVE_HOURS[1]:02d} "
+          f"({NAMES.get(main_m, main_m)}{corr}: irradiance below {CLOUDY_HOUR:.0%} of clear sky):")
     for d in days:
-        e = energy[main_m][d]
-        cloudy = np.isfinite(e) & (e < CLOUDY_DAY * e_cs[d])
+        jd = [j for j in day_idx[d] if DRIVE_HOURS[0] <= loc[j].hour < DRIVE_HOURS[1]]
+        g_ = data[main_m][:, jd]
+        cloudy = np.isfinite(g_) & (cs[:, jd] > 200) & (g_ < CLOUDY_HOUR * cs[:, jd])
+        rows = np.where(cloudy.any(axis=1))[0]
+        if not len(rows):
+            print(f"  {d:%a %d.%m.}: no cloudy hour along the route")
+            continue
         runs, i = [], 0
-        while i < len(pts):
-            if cloudy[i]:
-                j = i
-                while j + 1 < len(pts) and cloudy[j + 1]:
-                    j += 1
-                runs.append(f"km {km[i]:.0f}–{km[j]:.0f}")
-                i = j + 1
-            else:
-                i += 1
-        k = int(np.nanargmin(e / e_cs[d])) if np.isfinite(e).any() else None
-        dark = (f"darkest: km {km[k]:.0f} with {e[k]:.1f} of {e_cs[d][k]:.1f} kWh/m² "
-                f"({e[k] / e_cs[d][k]:.0%})") if k is not None else "no data"
-        print(f"  {d:%a %d.%m.}: {', '.join(runs) if runs else 'no cloudy stretch'}  |  {dark}")
+        while i < len(rows):
+            j = i
+            while j + 1 < len(rows) and rows[j + 1] == rows[j] + 1:
+                j += 1
+            seg = rows[i:j + 1]
+            hrs = [loc[jd[c]] for c in np.where(cloudy[seg].any(axis=0))[0]]
+            runs.append(f"km {km[seg[0]]:.0f}–{km[seg[-1]]:.0f} ({hrs[0]:%H:%M}–"
+                        f"{hrs[-1] + dt.timedelta(hours=1):%H:%M})")
+            i = j + 1
+        print(f"  {d:%a %d.%m.}: " + ", ".join(runs))
 
     # ------------------------------------------------------------ plot
     import matplotlib
@@ -165,7 +165,7 @@ def main():
     km_edges = np.concatenate([[km[0]], (km[:-1] + km[1:]) / 2, [km[-1]]])
 
     fig = plt.figure(figsize=(14, 13))
-    gs = fig.add_gridspec(3, 2, width_ratios=[50, 1], height_ratios=[1, 1, 1.1], hspace=0.35, wspace=0.03)
+    gs = fig.add_gridspec(3, 2, width_ratios=[50, 1], height_ratios=[1, 1, 1], hspace=0.35, wspace=0.03)
     ax1, ax2, ax3 = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[2, 0])
     title_m = f"{NAMES.get(main_m, main_m)}{corr}"
 
@@ -191,34 +191,35 @@ def main():
         ax.grid(axis="x", which="major", color="w", alpha=0.4)
         ax.set_xlabel("local time (ACST)")
 
-    colors = plt.get_cmap("viridis")(np.linspace(0, 0.9, len(days)))
-    styles = {m: s for m, s in zip(data, ["-", "--", ":", "-."])}
-    for d, c in zip(days, colors):
-        for m in data:
-            ax3.plot(km, energy[m][d], styles[m], color=c, lw=1.6 if m == main_m else 1.1,
-                     label=f"{d:%a %d.%m.}" if m == main_m else None)
-        ax3.plot(km, e_cs[d], color=c, lw=0.6, alpha=0.5)
-    ax3.plot([], [], "k-", label=title_m)
-    for m in data:
-        if m != main_m:
-            f = "" if a.no_bias_correction else f" × {tf.BIAS_FACTOR.get(m, 1.0):.2f}"
-            ax3.plot([], [], "k" + styles[m], label=f"{NAMES.get(m, m)}{f}")
-    ax3.plot([], [], "k-", lw=0.6, alpha=0.5, label="clear day")
-    ax3.set_xlim(km[0], km[-1])
-    ax3.set_xlabel("route km (Darwin → Adelaide)")
-    ax3.set_ylabel("energy per day, kWh/m²")
-    ax3.set_title("Energy per day at every route point (dips = clouds)")
-    ax3.grid(alpha=0.3)
-    ax3.legend(ncol=4, fontsize=8, loc="lower left")
+    other = [m for m in data if m != main_m]
+    if other:
+        o = other[0]
+        diff = np.where(cs > 50, data[o] - g, np.nan)
+        cmap3 = plt.get_cmap("PuOr_r").copy()
+        cmap3.set_bad("#2b2b2b")
+        pc3 = ax3.pcolormesh(t_edges, km_edges, diff, cmap=cmap3, vmin=-400, vmax=400, shading="flat")
+        fo = "" if a.no_bias_correction else f" × {tf.BIAS_FACTOR.get(o, 1.0):.2f}"
+        fig.colorbar(pc3, cax=fig.add_subplot(gs[2, 1]), label="W/m²")
+        ax3.set_title(f"Where the models disagree: {NAMES.get(o, o)}{fo} − {title_m} "
+                      f"(orange: {NAMES.get(o, o)} sees more sun, purple: less) – there the forecast is uncertain")
+    else:
+        ax3.axis("off")
+    for ax in (ax1, ax2, ax3):
+        if not ax.axison:
+            continue
+        ax.set_ylabel("route km (Darwin at top)")
+    ax3.invert_yaxis()
+    ax3.xaxis.set_major_locator(mdates.DayLocator())
+    ax3.xaxis.set_major_formatter(mdates.DateFormatter("%a %d.%m."))
+    ax3.set_xlabel("local time (ACST)")
     for name, tlat, tlon in TOWNS:
         dist = tf.haversine_km(lat, lon, tlat, tlon)
         if np.min(dist) < 30:
             k_town = km[int(np.argmin(dist))]
-            for ax in (ax1, ax2):
-                ax.axhline(k_town, color="w", lw=0.5, ls=":")
-                ax.text(t_edges[0], k_town, f" {name}", color="w", fontsize=7, va="bottom")
-            ax3.axvline(k_town, color="grey", lw=0.6, ls=":")
-            ax3.text(k_town, ax3.get_ylim()[1], name, fontsize=7, ha="center", va="bottom", color="grey")
+            for ax in (ax1, ax2, ax3):
+                ax.axhline(k_town, color="w" if ax is not ax3 else "0.4", lw=0.5, ls=":")
+                ax.text(t_edges[0], k_town, f" {name}", color="w" if ax is not ax3 else "0.3", fontsize=7,
+                        va="bottom")
 
     fig.suptitle(f"Route outlook from {now_local:%d.%m.%Y %H:%M} local time", fontsize=13)
     path = os.path.join(a.out, "route_outlook.png")
