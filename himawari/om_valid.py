@@ -31,9 +31,9 @@ Output (folder validation_openmeteo_<start date>/):
   reliability.csv      how far off is each forecast: irradiance forecast − actual (W/m²) per
                        point-hour, per lead time, calm vs. unsettled days and per period: share
                        within ±100 W/m², share with too little / too much sun, 50 % / 90 %
-                       percentile and maximum of the deviation, 10 % / 90 % with sign
+                       / 99 % percentile and maximum of the deviation, 10 % / 90 % with sign
   fig_deltas.png       every single deviation (W/m²) as a dot, per lead time, calm vs. unsettled
-  fig_reliability.png  per lead time: how often within ±100 W/m², 90 % and worst-case deviation
+  fig_reliability.png  per lead time: how often within ±100 W/m², deviation in 90 % / 99 % of the hours
   cloud_strength.csv   how cloudy: class of forecast vs. class of actual hour (clear ≥ 80 %,
   fig_cloud_strength.png light 60–80 %, medium 30–60 %, heavy < 30 % of clear sky), counts
   fig_timeseries.png   ECMWF × 1.06 only: newest forecast, 1 day and 2 days before in one figure,
@@ -482,7 +482,7 @@ def main():
                     too_little_sun_pct=round(100 * float((v < -WITHIN_WM2).mean()), 1),
                     too_much_sun_pct=round(100 * float((v > WITHIN_WM2).mean()), 1),
                     abs_p50_wm2=round(float(np.percentile(av, 50))), abs_p90_wm2=round(float(np.percentile(av, 90))),
-                    abs_max_wm2=round(float(av.max())),
+                    abs_p99_wm2=round(float(np.percentile(av, 99))), abs_max_wm2=round(float(av.max())),
                     p10_wm2=round(float(np.percentile(v, 10))), p90_wm2=round(float(np.percentile(v, 90))),
                     abs_p90_pct_of_clear_sky=round(float(np.percentile(pc, 90)), 1))
 
@@ -508,7 +508,7 @@ def main():
                 if r:
                     rel_rows.append(dict(model=m, lead=lab, period=plab, weather=wx, **r))
     rel_fields = ["model", "lead", "period", "weather", "n", "within_pct", "too_little_sun_pct", "too_much_sun_pct",
-                  "abs_p50_wm2", "abs_p90_wm2", "abs_max_wm2", "p10_wm2", "p90_wm2", "abs_p90_pct_of_clear_sky"]
+                  "abs_p50_wm2", "abs_p90_wm2", "abs_p99_wm2", "abs_max_wm2", "p10_wm2", "p90_wm2", "abs_p90_pct_of_clear_sky"]
     with open(os.path.join(a.out, "reliability.csv"), "w", newline="") as fcsv:
         w = csv.DictWriter(fcsv, fieldnames=rel_fields)
         w.writeheader()
@@ -519,7 +519,7 @@ def main():
             if r["period"] == "all":
                 print(f"  {r['model']:<13} {r['lead']:<13} {r['weather']:<9} {r['n']:>6} point-hours: "
                       f"{r['within_pct']:>5} % within, in 90 % of hours off by ≤ {r['abs_p90_wm2']} W/m², "
-                      f"worst {r['abs_max_wm2']} W/m²; too little sun {r['too_little_sun_pct']} %, "
+                      f"99 % ≤ {r['abs_p99_wm2']} W/m²; too little sun {r['too_little_sun_pct']} %, "
                       f"too much {r['too_much_sun_pct']} %")
 
     # ---- how cloudy? Classes of the share of clear-sky sunshine that arrives (per hour),
@@ -747,8 +747,8 @@ def main():
                     if wx == "all":
                         axs[0, 1].plot(xs, [rr[i]["abs_p90_wm2"] for i in xs], "-", marker="o", color=col,
                                        label=f"{m}: in 90 % of hours at most")
-                        axs[0, 1].plot(xs, [rr[i]["abs_max_wm2"] for i in xs], ":", marker="x", color=col,
-                                       label=f"{m}: worst hour")
+                        axs[0, 1].plot(xs, [rr[i]["abs_p99_wm2"] for i in xs], ":", marker="x", color=col,
+                                       label=f"{m}: in 99 % of hours at most")
             for c_i in range(2):
                 axs[0, c_i].set_xticks(range(len(LEADS)), [tick(lab) for _, lab in LEADS])
                 axs[0, c_i].grid(alpha=0.3)
@@ -757,7 +757,7 @@ def main():
             axs[0, 0].set_title(f"How often is the irradiance forecast right (within ±{WITHIN_WM2} W/m²)?",
                                 fontsize=10)
             axs[0, 1].set_ylabel("deviation [W/m²]")
-            axs[0, 1].set_title("How large is the deviation at most?", fontsize=10)
+            axs[0, 1].set_title("How large is the deviation at most? (90 % and 99 % of the hours)", fontsize=10)
             axs[0, 0].legend(fontsize=7, ncol=2)
             axs[0, 1].legend(fontsize=7)
             fig.suptitle("Reliability of the hourly irradiance by lead time"
